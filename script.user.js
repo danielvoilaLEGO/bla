@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         ALH Semi-Auto
 // @namespace    http://tampermonkey.net/
-// @version      201.5
+// @version      202.3
 // @description  Semi-auto flow: searches tickets + selects hour, stops at details for manual fill
 // @match        https://compratickets.alhambra-patronato.es/reservarEntradas.aspx*
-// @match        https://compratickets.alhambra-patronato.es/errorCompra*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_cookie
 // @grant        window.close
+// @run-at       document-start
 // @connect      2captcha.com
 // @connect      firestore.googleapis.com
 // @connect      ntfy.sh
@@ -35,13 +35,7 @@
     const SESSION_TIMEOUT_MS = 27 * 60 * 1000;
     // --- Scheduled precise Step-2 fire time in UTC ("HH:MM:SS" or "HH:MM:SS.mmm"). Empty = disabled ---
     const TARGET_UTC_TIME = ""; // e.g. "15:00:02" or "20:00:00.500" (500 ms)
-    const TARGET_ARM_WINDOW_MS = 60000; // start holding this long before target
-    const START_URL = "https://compratickets.alhambra-patronato.es/reservarEntradas.aspx?opc=142&gid=432&lg=en-GB&ca=0&m=GENERAL";
-    // --- Purchase error page / email-send error: keep only these sessionStorage keys, wipe the rest + cookies, restart ---
-    const PRESERVE_ON_RESTART = ["firebaseDocId", "autoFlow"];
-    // --- HTTP error pages that just get a plain refresh ---
-    const RELOAD_ON_HTTP_STATUS = [429, 504];
-    const ERROR_RELOAD_DELAY_MS = 3000;
+    const TARGET_ARM_WINDOW_MS = 12000; // start holding this long before target
     let running = false;
         let excludedDates = [];
     try {
@@ -56,22 +50,37 @@
     let chosenEmail = sessionStorage.getItem("chosenEmail") || "";
     let chosenEmailAddressId = sessionStorage.getItem("chosenEmailAddressId") || "";
 
-    // --- Buffered log intercept ---
+    // --- Buffered log intercept (never touches the DOM on the critical path) ---
     const _alhLogBuffer = [];
     const _origLog = console.log.bind(console);
+    let _alhFlushQueued = false;
+    const _alhDeferFlush = window.requestIdleCallback
+        ? (fn) => window.requestIdleCallback(fn, { timeout: 250 })
+        : (fn) => setTimeout(fn, 0);
+
+    function _alhFlushLog() {
+        _alhFlushQueued = false;
+        const logDiv = document.getElementById("alhLog");
+        if (!logDiv || _alhLogBuffer.length === 0) return;
+        const frag = document.createDocumentFragment();
+        while (_alhLogBuffer.length) {
+            const line = document.createElement("div");
+            line.textContent = _alhLogBuffer.shift();
+            frag.appendChild(line);
+        }
+        logDiv.appendChild(frag);
+        logDiv.scrollTop = logDiv.scrollHeight;
+    }
+
     console.log = (...args) => {
         _origLog(...args);
         const msg = args.map(a => (typeof a === "object" ? JSON.stringify(a) : String(a))).join(" ");
-        const now = new Date();
-        const ts = now.toTimeString().slice(0, 8);
-        const logDiv = document.getElementById("alhLog");
-        if (logDiv) {
-            const line = document.createElement("div");
-            line.textContent = `[${ts}] ${msg}`;
-            logDiv.appendChild(line);
-            logDiv.scrollTop = logDiv.scrollHeight;
-        } else {
-            _alhLogBuffer.push(`[${ts}] ${msg}`);
+        const ts = new Date().toTimeString().slice(0, 8);
+        _alhLogBuffer.push(`[${ts}] ${msg}`);
+        if (_alhLogBuffer.length > 500) _alhLogBuffer.splice(0, _alhLogBuffer.length - 500);
+        if (!_alhFlushQueued) {
+            _alhFlushQueued = true;
+            _alhDeferFlush(_alhFlushLog);
         }
     };
 
@@ -114,6 +123,210 @@
             console.log("KeepAlive: Could not start AudioContext:", e);
         }
     }
+
+    // ===================================================================
+    // === FAST HOUR PATH ================================================
+    // Arms at document-start. The instant the hour radios + the Step 3
+    // button exist in the (still-parsing) document it picks a slot and
+    // submits, without waiting for load, Firebase, or the panel.
+    // Replaces ~0.3-2.5s of overhead with ~1 round trip.
+    // ===================================================================
+    const FAST_HOURS = true;             // master switch for the fast hour path
+    const FAST_SINGLE_POSTBACK = true;   // select + submit in one tick (1 round trip instead of 2)
+    const FAST_SETTLE_MS = 120;          // grace for __EVENTVALIDATION to finish parsing
+    const FAST_MAX_RETRY_SLOTS = 3;      // distinct slots to burn through before reusing the list
+    const _alhT0 = performance.now();
+    const _pageWin = (typeof unsafeWindow !== "undefined") ? unsafeWindow : window;
+
+    // --- Sleep until an absolute Date.now() target with ~1ms accuracy ---
+    function sleepUntil(targetMs) {
+        return new Promise(resolve => {
+            const tick = () => {
+                const left = targetMs - Date.now();
+                if (left <= 0) return resolve();
+                if (left > 300) return setTimeout(tick, left - 250);
+                if (left > 12) return requestAnimationFrame(tick);
+                while (Date.now() < targetMs) { /* final busy-wait */ }
+                resolve();
+            };
+            tick();
+        });
+    }
+
+    // --- Poll a predicate instead of sleeping a fixed amount ---
+    function waitFor(predicate, timeoutMs, pollMs = 25) {
+        return new Promise(resolve => {
+            const deadline = Date.now() + timeoutMs;
+            const tick = () => {
+                let hit = false;
+                try { hit = !!predicate(); } catch (e) {}
+                if (hit) return resolve(true);
+                if (Date.now() >= deadline) return resolve(false);
+                setTimeout(tick, pollMs);
+            };
+            tick();
+        });
+    }
+
+    const FastHours = (function () {
+        let fired = false;
+        let firedAt = 0;
+        let observer = null;
+        let timer = null;
+        let firstSeen = 0;
+
+        function config() {
+            return {
+                findBest: sessionStorage.getItem("findBestSlot") !== "false",
+                rank: parseInt(sessionStorage.getItem("bestSlotRank"), 10) || 1,
+                preferred: sessionStorage.getItem("preferredTime") || "",
+                needed: (parseInt(sessionStorage.getItem("numTickets"), 10) || 0) +
+                        (parseInt(sessionStorage.getItem("numTeenTickets"), 10) || 0) +
+                        (parseInt(sessionStorage.getItem("numChildTickets"), 10) || 0)
+            };
+        }
+
+        function tried() {
+            let list = [];
+            try { list = JSON.parse(sessionStorage.getItem("triedSlots") || "[]"); } catch (e) {}
+            return (list.length >= FAST_MAX_RETRY_SLOTS) ? [] : list;
+        }
+
+        function readSlots() {
+            const out = [];
+            const labels = document.querySelectorAll(".hours-select label");
+            for (const label of labels) {
+                const span = label.querySelector("span");
+                if (!span) continue;
+                const txt = span.textContent;
+                const seats = txt.match(/\((\d+)\)/);
+                if (!seats) continue;
+                const radio = label.querySelector("input[type='radio']");
+                if (!radio || radio.disabled) continue;
+                const timeMatch = txt.match(/(\d{1,2}:\d{2})/);
+                out.push({
+                    tickets: parseInt(seats[1], 10),
+                    radio,
+                    text: txt.trim(),
+                    time: timeMatch ? timeMatch[1] : ""
+                });
+            }
+            return out;
+        }
+
+        function choose(slots, c, skip) {
+            const fresh = slots.filter(s => skip.indexOf(s.text) === -1);
+            const pool0 = fresh.length ? fresh : slots;
+            if (c.preferred && !c.findBest) {
+                const viable = pool0.filter(s => s.tickets >= c.needed);
+                const pool = viable.length ? viable : pool0;
+                const exact = pool.find(s => s.time === c.preferred);
+                if (exact) return exact;
+                const pref = timeToMinutes(c.preferred);
+                let best = null, bestDiff = Infinity;
+                for (const s of pool) {
+                    if (!s.time) continue;
+                    const d = Math.abs(timeToMinutes(s.time) - pref);
+                    if (d < bestDiff) { bestDiff = d; best = s; }
+                }
+                if (best) return best;
+            }
+            const sorted = pool0.slice().sort((a, b) => b.tickets - a.tickets);
+            return sorted[Math.min(c.rank - 1, sorted.length - 1)] || null;
+        }
+
+        // Fire an ASP.NET postback without going through a javascript: href
+        function postBack(target, arg) {
+            try {
+                const pb = (typeof __doPostBack === "function")
+                    ? __doPostBack
+                    : (typeof _pageWin.__doPostBack === "function" ? _pageWin.__doPostBack : null);
+                if (pb) { pb(target, arg || ""); return true; }
+            } catch (e) {}
+            const form = document.forms[0];
+            if (!form) return false;
+            const et = form.elements["__EVENTTARGET"];
+            const ea = form.elements["__EVENTARGUMENT"];
+            if (et) et.value = target;
+            if (ea) ea.value = arg || "";
+            if (!form.onsubmit || form.onsubmit() !== false) form.submit();
+            return true;
+        }
+
+        function submitStep3(btn) {
+            const raw = (btn.getAttribute("href") || "") + " " + (btn.getAttribute("onclick") || "");
+            const m = raw.match(/__doPostBack\(\s*['"]([^'"]*)['"]\s*,\s*['"]([^'"]*)['"]\s*\)/);
+            if (m) return postBack(m[1], m[2]);
+            btn.click();
+            return true;
+        }
+
+        function attempt() {
+            if (fired) return true;
+            if (!document.querySelector(".hours-select")) return false;
+            const btn = document.getElementById("ctl00_ContentMaster1_ucReservarEntradasBaseAlhambra1_btnIrPaso3");
+            if (!btn) return false;
+            const form = document.forms[0];
+            if (!form || !form.elements["__VIEWSTATE"]) return false;
+
+            if (!firstSeen) firstSeen = performance.now();
+            // __EVENTVALIDATION is emitted at the very bottom of the WebForms <form>;
+            // give the parser a short grace period before submitting without it.
+            if (!form.elements["__EVENTVALIDATION"] &&
+                performance.now() - firstSeen < FAST_SETTLE_MS) return false;
+
+            const slots = readSlots();
+            if (!slots.length) return false;
+            const pick = choose(slots, config(), tried());
+            if (!pick) return false;
+
+            fired = true;
+            firedAt = Math.round(performance.now() - _alhT0);
+            stop();
+
+            const skip = tried();
+            skip.push(pick.text);
+            try {
+                sessionStorage.setItem("triedSlots", JSON.stringify(skip));
+                sessionStorage.setItem("selectedSlot", pick.text);
+            } catch (e) {}
+            selectedSlot = pick.text;
+
+            try { pick.radio.checked = true; } catch (e) {}
+            try { pick.radio.click(); } catch (e) {}
+            if (FAST_SINGLE_POSTBACK) {
+                submitStep3(btn);
+            } else {
+                setTimeout(() => submitStep3(btn), 0);
+            }
+            console.log(`FastHours: picked "${pick.text}" and submitted at T+${firedAt}ms ` +
+                        `(${slots.length} slots visible, attempt #${skip.length})`);
+            return true;
+        }
+
+        function stop() {
+            if (observer) { observer.disconnect(); observer = null; }
+            if (timer) { clearInterval(timer); timer = null; }
+        }
+
+        function arm() {
+            if (!FAST_HOURS) return;
+            if (sessionStorage.getItem("autoFlow") !== "true") return;
+            if (attempt()) return;
+            observer = new MutationObserver(attempt);
+            observer.observe(document.documentElement || document, { childList: true, subtree: true });
+            // Safety net while the document is still streaming
+            timer = setInterval(attempt, 15);
+            window.addEventListener("load", () => {
+                attempt();
+                if (timer) { clearInterval(timer); timer = null; }
+            }, { once: true, capture: true });
+        }
+
+        return { arm, stop, attempt, hasFired: () => fired, firedAt: () => firedAt };
+    })();
+
+    FastHours.arm();
 
     // --- Wait for element utility ---
     function waitForElement(selector, timeout = 15000) {
@@ -224,6 +437,9 @@
     }
 
     // --- Add tickets by button ID ---
+    const TICKET_CLICK_GAP_MS = 250;    // minimum gap between +1 clicks (rate-limit safety)
+    const TICKET_SETTLE_MAX_MS = 3000;  // hard cap; we bail out early as soon as the row updates
+
     async function addTickets(targetCount, btnPlusId) {
         console.log(`AutoFlow: Target count: ${targetCount}`);
         const ticketsToAdd = targetCount;
@@ -234,12 +450,20 @@
         console.log(`AutoFlow: Need to add ${ticketsToAdd} more (target: ${targetCount})`);
         for (let i = 0; i < ticketsToAdd; i++) {
             console.log(`AutoFlow: Adding ticket ${i + 1} of ${ticketsToAdd}`);
-            await new Promise(resolve => setTimeout(resolve, 500));
+            await new Promise(resolve => setTimeout(resolve, TICKET_CLICK_GAP_MS));
             const ticketBtn = document.getElementById(btnPlusId);
             if (ticketBtn) {
+                const row = ticketBtn.closest("tr") || ticketBtn.parentElement;
+                const before = row ? row.textContent : null;
+                const t = performance.now();
                 ticketBtn.click();
-                console.log(`AutoFlow: Waiting 3 second after ticket click...`);
-                await new Promise(resolve => setTimeout(resolve, 3000));
+                // Wait for the UpdatePanel to actually refresh instead of a flat 3s
+                const changed = await waitFor(
+                    () => !ticketBtn.isConnected || (row && row.textContent !== before),
+                    TICKET_SETTLE_MAX_MS,
+                    25
+                );
+                console.log(`AutoFlow: Ticket row ${changed ? "updated" : "did not update"} after ${Math.round(performance.now() - t)}ms`);
             } else {
                 console.log(`AutoFlow: Ticket button not found: ${btnPlusId}`);
                 return false;
@@ -520,64 +744,6 @@
 
         console.log(`ClearCookies: Total operations: ${totalDeleted}`);
         console.log(`ClearCookies: Remaining document.cookie: "${document.cookie}"`);
-    }
-
-    // --- Purchase error page: "no ha podido confirmarse tu compra" ---
-    function isPurchaseErrorPage() {
-        return /^\/errorCompra/i.test(location.pathname);
-    }
-
-    // --- "An error occurred while sending the email. Reload the page to try again." ---
-    function isEmailSendError() {
-        const span = document.getElementById("ctl00_ContentMaster1_ucReservarEntradasBaseAlhambra1_lblAvisoValidacionTexto");
-        return !!span && span.textContent.toLowerCase().includes("error");
-    }
-
-    // --- Watch for the email-send error appearing at any point (it arrives via partial postback, no page load) ---
-    function watchForEmailSendError() {
-        const observer = new MutationObserver(() => {
-            if (isEmailSendError()) {
-                observer.disconnect();
-                resetSessionAndRestart("Email send error");
-            }
-        });
-        observer.observe(document.body, { childList: true, subtree: true });
-    }
-
-    // --- Save preserved keys, wipe session + cookies, re-inject keys, restart booking ---
-    let restarting = false;
-    async function resetSessionAndRestart(reason) {
-        if (restarting) return;
-        restarting = true;
-        console.log(`Restart: ${reason} — resetting session and restarting booking`);
-        const saved = {};
-        for (const key of PRESERVE_ON_RESTART) {
-            const value = sessionStorage.getItem(key);
-            if (value !== null) saved[key] = value;
-        }
-        sessionStorage.clear();
-        await clearAllCookies();
-        for (const [key, value] of Object.entries(saved)) {
-            sessionStorage.setItem(key, value);
-        }
-        console.log("Restart: Kept", JSON.stringify(saved), "— reloading booking page in 2s...");
-        setTimeout(() => {
-            location.href = START_URL;
-        }, 2000);
-    }
-
-    // --- Returns the HTTP status if this page is a 429/504 error page, else 0 ---
-    function detectHttpErrorStatus() {
-        const nav = performance.getEntriesByType("navigation")[0];
-        if (nav && RELOAD_ON_HTTP_STATUS.includes(nav.responseStatus)) {
-            return nav.responseStatus;
-        }
-        // Fallback: error pages served with a 200 status
-        const heading = document.querySelector("h1, h2");
-        const text = document.title + " " + (heading ? heading.textContent : "");
-        const fromText = /\b429\b|Too Many Requests/i.test(text) ? 429
-                       : /\b504\b|Gateway Time-?out/i.test(text) ? 504 : 0;
-        return RELOAD_ON_HTTP_STATUS.includes(fromText) ? fromText : 0;
     }
 
 
@@ -941,11 +1107,10 @@
     }
 
     // --- Fetch excluded dates from Firebase ---
-    // force=true bypasses the sessionStorage cache (used by the "Reload Excluded" button)
-    async function fetchExcludedDates(force = false) {
-        if (!force && excludedDates.length > 0) {
+    async function fetchExcludedDates() {
+        if (excludedDates.length > 0) {
             console.log("ExcludedDates: Using cached excluded dates:", excludedDates.join(", "));
-            return true;
+            return;
         }
         console.log("ExcludedDates: Fetching from Firebase...");
         return new Promise((resolve) => {
@@ -955,25 +1120,21 @@
                 onload: (response) => {
                     try {
                         const data = JSON.parse(response.responseText);
-                        if (data.error) {
-                            // Keep the current list on API errors
-                            console.log("ExcludedDates: Firebase error:", data.error.message);
-                            resolve(false);
-                            return;
+                        if (data.fields && data.fields.dates && data.fields.dates.stringValue) {
+                            excludedDates = data.fields.dates.stringValue.split(",").map(d => d.trim()).filter(d => d);
+                            sessionStorage.setItem("excludedDates", JSON.stringify(excludedDates));
+                            console.log("ExcludedDates: Loaded excluded dates:", excludedDates.join(", "));
+                        } else {
+                            console.log("ExcludedDates: No 'dates' field found or empty");
                         }
-                        const raw = data.fields && data.fields.dates && data.fields.dates.stringValue;
-                        excludedDates = raw ? raw.split(",").map(d => d.trim()).filter(d => d) : [];
-                        sessionStorage.setItem("excludedDates", JSON.stringify(excludedDates));
-                        console.log("ExcludedDates: Loaded excluded dates:", excludedDates.join(", ") || "none");
-                        resolve(true);
                     } catch (e) {
                         console.log("ExcludedDates: Parse error:", e);
-                        resolve(false);
                     }
+                    resolve();
                 },
                 onerror: () => {
                     console.log("ExcludedDates: Network error");
-                    resolve(false);
+                    resolve();
                 }
             });
         });
@@ -1176,9 +1337,32 @@
         await new Promise(resolve => setTimeout(resolve, 2000));
 
         // Check for email send error
-        if (isEmailSendError()) {
-            console.log("EmailVerify: ERROR detected — email send failed");
-            await resetSessionAndRestart("Email send error");
+        const errorSpan = document.getElementById("ctl00_ContentMaster1_ucReservarEntradasBaseAlhambra1_lblAvisoValidacionTexto");
+        if (errorSpan && errorSpan.textContent.toLowerCase().includes("error")) {
+            console.log("EmailVerify: ERROR detected — email send failed:", errorSpan.textContent.trim());
+            console.log("EmailVerify: Clearing cookies and restarting via new tab...");
+            const transfer = {};
+            for (let i = 0; i < sessionStorage.length; i++) {
+                const key = sessionStorage.key(i);
+                transfer[key] = sessionStorage.getItem(key);
+            }
+            transfer["captchaSolved"] = "false";
+            transfer["emailVerified"] = "false";
+            delete transfer["cookiesCleared"];
+            localStorage.setItem("alhTransfer", JSON.stringify(transfer));
+            await clearAllCookies();
+            location.reload();
+            // console.log("EmailVerify: Opening new tab and closing this one...");
+            // const url = "https://compratickets.alhambra-patronato.es/reservarEntradas.aspx?opc=142&gid=432&lg=en-GB&ca=0&m=GENERAL";
+            // const newWin = window.open(url, "_blank");
+            // if (newWin) {
+            //     window.close();
+            //     await new Promise(resolve => setTimeout(resolve, 500));
+            //     location.replace("about:blank");
+            // } else {
+            //     console.log("EmailVerify: Popup blocked, redirecting current tab instead");
+            //     location.href = url;
+            // }
             return false;
         }
 
@@ -1288,7 +1472,7 @@
                 console.log("AutoFlow: 403 Forbidden detected, restarting flow in 3s...");
                 running = false;
                 setTimeout(() => {
-                    location.href = START_URL;
+                    location.href = "https://compratickets.alhambra-patronato.es/reservarEntradas.aspx?opc=142&gid=432&lg=en-GB&ca=0&m=GENERAL";
                 }, 3000);
                 return;
             }
@@ -1369,7 +1553,12 @@
 
             // RESUME: Hours page → pick best slot, click Step 3, then STOP
             if (page === "hours") {
-                console.log("AutoFlow: STEP 4 - Pick Best Time Slot");
+                if (FastHours.hasFired()) {
+                    console.log(`AutoFlow: Fast path already selected + submitted the hour at T+${FastHours.firedAt()}ms — standing by`);
+                    running = false;
+                    return;
+                }
+                console.log("AutoFlow: STEP 4 - Pick Best Time Slot (fast path did not fire)");
                 const picked = pickBestSlot();
                 if (!picked) {
                     console.log("AutoFlow: ERROR - Could not pick best slot");
@@ -1710,7 +1899,7 @@
                         sessionStorage.removeItem("sessionStopwatchStart");
                         // Mark cookies as already cleared so step1 won't do new-tab dance again
                         sessionStorage.setItem("cookiesCleared", "1");
-                        location.href = START_URL;
+                        location.href = "https://compratickets.alhambra-patronato.es/reservarEntradas.aspx?opc=142&gid=432&lg=en-GB&ca=0&m=GENERAL";
                         return;
                     }
 
@@ -1719,14 +1908,29 @@
                     const msToTarget = msUntilTargetUTC();
                     if (msToTarget > 0 && msToTarget <= TARGET_ARM_WINDOW_MS) {
                         console.log(`AutoFlow: Scheduled fire armed — holding ${(msToTarget / 1000).toFixed(1)}s until ${TARGET_UTC_TIME} UTC`);
-                        await new Promise(resolve => setTimeout(resolve, msToTarget));
-                        console.log("AutoFlow: Scheduled time reached — firing Step 2 now!");
+                        // setTimeout drifts/throttles; sleepUntil lands within ~1ms
+                        const fireAt = Date.now() + msToTarget;
+                        await sleepUntil(fireAt);
+                        console.log(`AutoFlow: Scheduled time reached (drift ${Date.now() - fireAt}ms) — firing Step 2 now!`);
                     }
 
                     console.log("AutoFlow: Clicking Step 2");
+                    const _step2T = performance.now();
                     step2Btn.click();
-                    console.log("AutoFlow: Waiting 5 seconds for page to reload...");
-                    await new Promise(resolve => setTimeout(resolve, 5000));
+                    // Poll for the hours page instead of a flat 5s sleep: if Step 2 is an
+                    // async UpdatePanel postback this saves several seconds.
+                    const _gotHours = await waitFor(
+                        () => document.querySelector(".hours-select") || FastHours.hasFired(),
+                        5000,
+                        20
+                    );
+                    console.log(`AutoFlow: Step 2 settled after ${Math.round(performance.now() - _step2T)}ms (hours: ${!!_gotHours})`);
+
+                    if (FastHours.hasFired()) {
+                        console.log(`AutoFlow: Fast path grabbed the hour at T+${FastHours.firedAt()}ms — standing by`);
+                        running = false;
+                        return;
+                    }
 
                     const hoursSelect = document.querySelector(".hours-select");
                     if (hoursSelect) {
@@ -1746,6 +1950,11 @@
             }
 
             // STEP 4: Pick best slot
+            if (FastHours.hasFired()) {
+                console.log(`AutoFlow: Fast path already selected + submitted the hour at T+${FastHours.firedAt()}ms — standing by`);
+                running = false;
+                return;
+            }
             console.log("AutoFlow: STEP 4 - Pick Best Time Slot");
             const picked = pickBestSlot();
             if (!picked) {
@@ -1853,7 +2062,6 @@
 
                 <span style="color:#444;margin:0 4px">|</span>
 
-                <button id="btnReloadExcluded" style="${btnStyle}background:#b9770e;" title="Re-fetch excluded dates from Firebase (keeps session)">&#x21bb; Excluded Dates</button>
                 <button id="btnReset" style="${btnStyle}background:#c0392b;">RESET</button>
             </div>
 
@@ -2036,14 +2244,6 @@
 
         if (autoFlow) document.getElementById("btnAutoFlow").classList.add("alh-running");
 
-        // --- RELOAD EXCLUDED DATES (no session reset; running flow picks it up on its next Step 2 loop) ---
-        document.getElementById("btnReloadExcluded").onclick = async () => {
-            btnBusy("btnReloadExcluded", "⏳…");
-            const ok = await fetchExcludedDates(true);
-            btnReady("btnReloadExcluded", ok ? `✔ ${excludedDates.length} excluded` : "✘ Error");
-            setTimeout(() => btnReady("btnReloadExcluded"), 3000);
-        };
-
         // --- FILL DETAILS BUTTON (Semi-Auto feature) ---
         document.getElementById("btnFillDetails").onclick = async () => {
             const docId = document.getElementById("inputFillDocId").value.trim();
@@ -2148,6 +2348,7 @@
 
             selectedSlot = "";
             sessionStorage.removeItem("selectedSlot");
+            sessionStorage.removeItem("triedSlots");
 
             firebaseFetched = false;
             sessionStorage.removeItem("firebaseFetched");
@@ -2187,7 +2388,7 @@
 
             console.log("RESET: Complete - All flags cleared");
 
-            location.href = START_URL;
+            location.href = "https://compratickets.alhambra-patronato.es/reservarEntradas.aspx?opc=142&gid=432&lg=en-GB&ca=0&m=GENERAL";
         };
     }
 
@@ -2234,32 +2435,27 @@
         localStorage.removeItem("alhTransfer");
     }
 
-    const wait = setInterval(async () => {
+    let _initPoll = null;
+    let _initDone = false;
 
-        if (document.body) {
+    async function initWhenReady() {
 
-            clearInterval(wait);
+        if (_initDone || !document.body) return;
+        // Wait for a fully parsed DOM so detectCurrentPage() sees every step button.
+        // The time-critical hour grab does NOT go through here — FastHours already
+        // armed at document-start.
+        if (document.readyState === "loading") return;
+        _initDone = true;
+        if (_initPoll) { clearInterval(_initPoll); _initPoll = null; }
 
-            // Purchase error page → keep doc ID, wipe session + cookies, restart booking
-            if (isPurchaseErrorPage()) {
-                await resetSessionAndRestart("Purchase error page");
-                return;
+        {
+            console.log(`Init: body ready at T+${Math.round(performance.now() - _alhT0)}ms (readyState: ${document.readyState})`);
+
+            // Once we are off the hours page the retry list is stale — drop it so the
+            // next hours page starts from the best slot again.
+            if (!document.querySelector(".hours-select")) {
+                sessionStorage.removeItem("triedSlots");
             }
-
-            // 429 / 504 → plain refresh (replace() instead of reload() avoids the POST-resubmit prompt)
-            const httpErrorStatus = detectHttpErrorStatus();
-            if (httpErrorStatus) {
-                console.log(`Init: HTTP ${httpErrorStatus} page detected, refreshing in ${ERROR_RELOAD_DELAY_MS / 1000}s...`);
-                setTimeout(() => location.replace(location.href), ERROR_RELOAD_DELAY_MS);
-                return;
-            }
-
-            // Email-send error → same reset as the purchase error page (already on screen, or appearing later)
-            if (isEmailSendError()) {
-                await resetSessionAndRestart("Email send error on page load");
-                return;
-            }
-            watchForEmailSendError();
 
             // Early check: if stuck on "Checking Your Browser" page, reload immediately
             const _h2s = document.querySelectorAll("h2");
@@ -2329,15 +2525,7 @@
             dismissCookieBanner();
             createPanel();
             // Flush buffered log messages
-            const _logDiv = document.getElementById("alhLog");
-            if (_logDiv && _alhLogBuffer.length > 0) {
-                _alhLogBuffer.forEach(msg => {
-                    const line = document.createElement("div");
-                    line.textContent = msg;
-                    _logDiv.appendChild(line);
-                });
-                _logDiv.scrollTop = _logDiv.scrollHeight;
-            }
+            _alhFlushLog();
 
             if (firebaseError) {
                 const _logDiv2 = document.getElementById("alhLog");
@@ -2357,6 +2545,11 @@
 
         }
 
-    }, 500);
+    }
+
+    // Start as early as possible: immediately, on every parser tick, and on DOMContentLoaded.
+    _initPoll = setInterval(initWhenReady, 10);
+    document.addEventListener("DOMContentLoaded", initWhenReady, { once: true });
+    initWhenReady();
 
 })();
