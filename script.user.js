@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALH Semi-Auto
 // @namespace    http://tampermonkey.net/
-// @version      207.5
+// @version      208.5
 // @description  Semi-auto flow: searches tickets + selects hour, stops at details for manual fill
 // @match        https://compratickets.alhambra-patronato.es/reservarEntradas.aspx*
 // @match        https://compratickets.alhambra-patronato.es/errorCompra*
@@ -53,7 +53,7 @@
     let bestSlotRank = parseInt(sessionStorage.getItem("bestSlotRank"), 10) || 1;
     let preferredTime = sessionStorage.getItem("preferredTime") || "";
     let emailVerified = sessionStorage.getItem("emailVerified") === "true";
-    const OPENINBOX_API_KEY = "tmp_839cf0f3550744fe8505c23e0d9f16d7";
+    const OPENINBOX_API_KEY = "tmp_d18a8aaa87e84ea9b8c26bae2c849b32";
     let chosenEmail = sessionStorage.getItem("chosenEmail") || "";
     let chosenEmailAddressId = sessionStorage.getItem("chosenEmailAddressId") || "";
 
