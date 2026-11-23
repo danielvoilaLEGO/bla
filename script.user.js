@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALH Semi-Auto
 // @namespace    http://tampermonkey.net/
-// @version      208.5
+// @version      209.5
 // @description  Semi-auto flow: searches tickets + selects hour, stops at details for manual fill
 // @match        https://compratickets.alhambra-patronato.es/reservarEntradas.aspx*
 // @match        https://compratickets.alhambra-patronato.es/errorCompra*
@@ -357,13 +357,12 @@
     }
 
     // --- Solve reCAPTCHA using 2captcha API ---
-    async function solve2Captcha() {
+    async function solve2Captcha(siteKey = "6LfXS2IUAAAAADr2WUPQDzAnTEbSQzE1Jxh0Zi0a") {
         if (!apiKey2Captcha) {
             console.log("AutoFlow: No 2captcha API key set. Waiting for manual solve...");
             return null;
         }
-        console.log("AutoFlow: Solving captcha using 2captcha API...");
-        const siteKey = "6LfXS2IUAAAAADr2WUPQDzAnTEbSQzE1Jxh0Zi0a";
+        console.log("AutoFlow: Solving captcha using 2captcha API... sitekey:", siteKey);
         const pageUrl = window.location.href;
         return new Promise((resolve) => {
             GM_xmlhttpRequest({
@@ -442,6 +441,120 @@
         }
         console.log("AutoFlow: Captcha wait timeout");
         return false;
+    }
+
+    // --- "Verifying your browser" reCAPTCHA challenge shown before the real page ---
+    const CHALLENGE_FALLBACK_SITEKEY = "6Lc3h-EcAAAAAJhfCgLKYnd5YPoJCee-CeGqhM8Y";
+
+    function isCaptchaChallengePage() {
+        return !!(document.querySelector("#content .challenge-title") && document.getElementById("captcha"));
+    }
+
+    // The widget is rendered by JS, so read the sitekey from its iframe once it appears
+    async function getChallengeSiteKey(timeoutMs = 10000) {
+        const start = Date.now();
+        while (Date.now() - start < timeoutMs) {
+            const frame = document.querySelector('#captcha iframe[src*="recaptcha/api2/anchor"]');
+            if (frame) {
+                const key = new URL(frame.src).searchParams.get("k");
+                if (key) return key;
+            }
+            await new Promise(r => setTimeout(r, 250));
+        }
+        console.log("Challenge: sitekey iframe not found, using fallback sitekey");
+        return CHALLENGE_FALLBACK_SITEKEY;
+    }
+
+    // Put the token in the response textarea and fire the widget's callback (runs in page context)
+    function injectChallengeToken(token) {
+        document.documentElement.removeAttribute("data-alh-captcha-result");
+        const script = document.createElement("script");
+        script.textContent = `
+            (function () {
+                const token = ${JSON.stringify(token)};
+                const root = document.documentElement;
+                document.querySelectorAll("textarea[name='g-recaptcha-response'], #g-recaptcha-response").forEach(t => {
+                    t.value = token;
+                    t.innerHTML = token;
+                });
+                function findCallback(o, depth, seen) {
+                    if (!o || typeof o !== "object" || depth > 8 || seen.has(o)) return null;
+                    seen.add(o);
+                    for (const k in o) {
+                        let v;
+                        try { v = o[k]; } catch (e) { continue; }
+                        if (k === "callback") {
+                            if (typeof v === "function") return v;
+                            if (typeof v === "string" && typeof window[v] === "function") return window[v];
+                        }
+                        const r = findCallback(v, depth + 1, seen);
+                        if (r) return r;
+                    }
+                    return null;
+                }
+                try {
+                    const cb = findCallback(window.___grecaptcha_cfg && window.___grecaptcha_cfg.clients, 0, new Set());
+                    if (cb) {
+                        cb(token);
+                        root.setAttribute("data-alh-captcha-result", "callback");
+                    } else {
+                        const form = document.querySelector("#captcha")?.closest("form") || document.querySelector("form");
+                        if (form) {
+                            root.setAttribute("data-alh-captcha-result", "form");
+                            form.submit();
+                        } else {
+                            root.setAttribute("data-alh-captcha-result", "none");
+                        }
+                    }
+                } catch (e) {
+                    root.setAttribute("data-alh-captcha-result", "error: " + e);
+                }
+            })();
+        `;
+        document.documentElement.appendChild(script);
+        script.remove();
+        return document.documentElement.getAttribute("data-alh-captcha-result");
+    }
+
+    async function waitForChallengeGone(maxWaitMs) {
+        const start = Date.now();
+        while (Date.now() - start < maxWaitMs) {
+            if (!isCaptchaChallengePage()) return true;
+            await new Promise(r => setTimeout(r, 500));
+        }
+        return false;
+    }
+
+    // Returns once the challenge is gone from the DOM (the page usually navigates and the script restarts instead)
+    async function handleCaptchaChallenge() {
+        console.log("Challenge: 'Verifying your browser' reCAPTCHA detected");
+        createPanel();
+        _alhFlushLog();
+
+        if (!manualCaptcha) {
+            const siteKey = await getChallengeSiteKey();
+            console.log("Challenge: sitekey:", siteKey);
+            const token = await solve2Captcha(siteKey);
+            if (token) {
+                const result = injectChallengeToken(token);
+                console.log("Challenge: token injected, result:", result);
+                if (await waitForChallengeGone(20000)) {
+                    console.log("Challenge: passed");
+                    return;
+                }
+                console.log("Challenge: still showing after token, solve it manually");
+            } else {
+                console.log("Challenge: automatic solve failed, solve it manually");
+            }
+        } else {
+            console.log("Challenge: MANUAL mode - solve the captcha yourself");
+        }
+
+        if (await waitForChallengeGone(10 * 60 * 1000)) {
+            console.log("Challenge: passed");
+        } else {
+            console.log("Challenge: gave up waiting (10 min)");
+        }
     }
 
     // --- Add tickets by button ID ---
@@ -2509,6 +2622,16 @@
 
         {
             console.log(`Init: DOM ready at T+${Math.round(performance.now() - _alhT0)}ms (readyState: ${document.readyState})`);
+
+            // The challenge comes first: panel + logs are shown, Doc ID overlay only after it is solved
+            if (isCaptchaChallengePage()) {
+                await handleCaptchaChallenge();
+                // Page did not navigate: drop the early panel so it is rebuilt with the real state
+                const earlyPanel = document.getElementById("alhambraHelper");
+                if (earlyPanel) earlyPanel.remove();
+                document.body.style.marginTop = "";
+                if (isCaptchaChallengePage()) return;
+            }
 
             // Once we are off the hours page the retry list is stale — drop it so the
             // next hours page starts from the best slot again.
