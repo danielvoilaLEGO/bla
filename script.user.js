@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALH Semi-Auto
 // @namespace    http://tampermonkey.net/
-// @version      209.5
+// @version      211.5
 // @description  Semi-auto flow: searches tickets + selects hour, stops at details for manual fill
 // @match        https://compratickets.alhambra-patronato.es/reservarEntradas.aspx*
 // @match        https://compratickets.alhambra-patronato.es/errorCompra*
@@ -37,7 +37,7 @@
     // --- Scheduled precise Step-2 fire time in UTC ("HH:MM:SS" or "HH:MM:SS.mmm"). Empty = disabled ---
     const TARGET_UTC_TIME = ""; // e.g. "15:00:02" or "20:00:00.500" (500 ms)
     const TARGET_ARM_WINDOW_MS = 60000; // start holding this long before target
-    const START_URL = "https://compratickets.alhambra-patronato.es/reservarEntradas.aspx?opc=341&gid=432&lg=en-GB&ca=0&m=GENERAL";
+    const START_URL = "https://compratickets.alhambra-patronato.es/reservarEntradas.aspx?opc=142&gid=432&lg=en-GB&ca=0&m=GENERAL";
     // --- Purchase error page / email-send error: keep only these sessionStorage keys, wipe the rest + cookies, restart ---
     const PRESERVE_ON_RESTART = ["firebaseDocId", "autoFlow"];
     // --- HTTP error pages that just get a plain refresh ---
